@@ -22,12 +22,19 @@ export interface Habit {
   completedToday: boolean
   xpReward: number
   category: "strength" | "intelligence" | "agility" | "vitality"
+  // optional: store last completion id returned from backend so undo can delete it
+  lastCompletionId?: number | string | null
 }
 
 export default function HabitPlannerPage() {
+  // Do not access localStorage during initial render to avoid
+  // SSR/CSR hydration mismatches. The auto-login effect will run on
+  // the client and set `isLoggedIn` appropriately after mount.
   const [isLoggedIn, setIsLoggedIn] = useState(false)
+  const [authLoading, setAuthLoading] = useState(true)
   const [showCongratulations, setShowCongratulations] = useState(false)
   const [playerName, setPlayerName] = useState("")
+  const [playerId, setPlayerId] = useState<number | null>(null)
   const [showHistory, setShowHistory] = useState(false)
   const [showAbout, setShowAbout] = useState(false)
   const [playerLevel, setPlayerLevel] = useState(1)
@@ -50,14 +57,230 @@ export default function HabitPlannerPage() {
     setAudioEnabledState(isAudioEnabled())
   }, [])
 
-  const handleLogin = (name: string, isNewUser: boolean) => {
-    setPlayerName(name)
-    if (isNewUser) {
-      setShowCongratulations(true)
-    } else {
-      setIsLoggedIn(true)
+  // Auto-login: if a player name is stored locally, try to load their data.
+  useEffect(() => {
+    const storedName = typeof window !== 'undefined' ? localStorage.getItem('player:name') : null
+    // If no stored player name, finish auth loading and show login
+    if (!storedName) {
+      setAuthLoading(false)
+      return
     }
+
+    ;(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/players/by-name/${encodeURIComponent(storedName)}`)
+        if (!res.ok) {
+          // Not found or backend error -> clear local storage
+          localStorage.removeItem('player:name')
+          localStorage.removeItem('player:id')
+          setAuthLoading(false)
+          return
+        }
+        const playerJson = await res.json()
+        setPlayerName(storedName)
+        setPlayerId(toNumberOrNull(playerJson.id))
+        if (playerJson.id) localStorage.setItem('player:id', String(playerJson.id))
+        setPlayerLevel(toNumber(playerJson.level, 1))
+        setPlayerXP(toNumber(playerJson.xp, 0))
+        setPlayerStats({
+          strength: toNumber(playerJson.strength, 1),
+          intelligence: toNumber(playerJson.intelligence, 1),
+          agility: toNumber(playerJson.agility, 1),
+          vitality: toNumber(playerJson.vitality, 1),
+        })
+        setIsLoggedIn(true)
+
+        // Load habits and completed quests for this player and wire lastCompletionId
+        try {
+          const [habRes, compRes] = await Promise.all([
+            fetch(`${API_BASE}/api/habits/`),
+            fetch(`${API_BASE}/api/completed-quests/`),
+          ])
+          let habs: any[] = []
+          let comps: any[] = []
+          if (habRes.ok) {
+            habs = await habRes.json()
+            setHabits(habs)
+          }
+          if (compRes.ok) {
+            comps = await compRes.json()
+            // Map completed quests into the shape expected by QuestHistory
+            const mapped = comps.map((c: any) => ({
+              id: String(c.id),
+              habit_id: c.habit_id,
+              name: c.name,
+              difficulty: c.difficulty,
+              xpEarned: c.xp_earned,
+              completedAt: new Date(c.completed_at),
+              category: c.category,
+            }))
+            setCompletedQuests(mapped)
+
+            // For habits loaded above, set the lastCompletionId to the most recent completion for that habit
+            if (habs.length > 0) {
+              setHabits((prevHabs) =>
+                prevHabs.map((h) => {
+                  const latest = comps.find((c: any) => c.habit_id === h.id)
+                  return latest ? { ...h, lastCompletionId: latest.id } : h
+                }),
+              )
+            }
+          }
+        } catch (e) {
+          console.warn('Failed to load habits/completions on auto-login', e)
+        }
+      } catch (e) {
+        console.warn('Auto-login failed', e)
+      } finally {
+        setAuthLoading(false)
+      }
+    })()
+  }, [])
+
+  // Base URL for backend API. In development, run the backend on port 8000
+  // and keep the frontend on 3000. You can set NEXT_PUBLIC_API_BASE to change it.
+  const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000"
+
+  // Robust numeric coercion helpers
+  const toNumber = (v: any, def: number): number => {
+    if (v === undefined || v === null) return def
+    const n = typeof v === "number" ? v : Number(v)
+    return Number.isFinite(n) ? n : def
   }
+
+  const toNumberOrNull = (v: any): number | null => {
+    if (v === undefined || v === null) return null
+    const n = typeof v === "number" ? v : Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+
+  const handleLogin = async (name: string, isNewUser: boolean) => {
+  // Basic client-side validation
+  if (!name || !name.trim()) return false
+
+    // Try to reach the backend to verify/create the player account. If the
+    // backend is not reachable, fall back to a simple localStorage-based
+    // persistence (development convenience only).
+    const sanitized = name.trim()
+
+    // Helper: local fallback storage key
+    const storageKey = `player:${sanitized}`
+
+  try {
+      if (isNewUser) {
+        // Attempt to create player on backend
+        const res = await fetch(`${API_BASE}/api/players/`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: sanitized }),
+        })
+
+  if (res.ok) {
+          // Persist locally too (so dev without backend still works)
+          localStorage.setItem(storageKey, JSON.stringify({ name: sanitized, createdAt: Date.now() }))
+          // Persist authoritative player info for auto-login
+          localStorage.setItem('player:name', sanitized)
+          const playerJson = await res.json()
+          // store player state so subsequent actions can persist updates
+          setPlayerName(sanitized)
+          setPlayerId(toNumberOrNull(playerJson.id))
+          if (playerJson.id) localStorage.setItem('player:id', String(playerJson.id))
+          setPlayerLevel(toNumber(playerJson.level, 1))
+          setPlayerXP(toNumber(playerJson.xp, 0))
+          setPlayerStats({
+            strength: toNumber(playerJson.strength, 1),
+            intelligence: toNumber(playerJson.intelligence, 1),
+            agility: toNumber(playerJson.agility, 1),
+            vitality: toNumber(playerJson.vitality, 1),
+          })
+          setShowCongratulations(true)
+          setAuthLoading(false)
+          return true
+        }
+
+        // If backend responded with 400 (already exists), notify user
+        if (res.status === 400) {
+          alert("Player already exists. Please sign in instead.")
+          return false
+        }
+
+        // Other non-OK statuses
+        const text = await res.text()
+  alert(`Failed to create account: ${res.status} ${text}`)
+  return false
+      } else {
+        // Sign in flow: check backend for player existence
+        const res = await fetch(`${API_BASE}/api/players/by-name/${encodeURIComponent(sanitized)}`)
+        if (res.ok) {
+          const playerJson = await res.json()
+          setPlayerName(sanitized)
+          setPlayerId(toNumberOrNull(playerJson.id))
+          // Persist player name for auto-login and player id for reference
+          localStorage.setItem('player:name', sanitized)
+          if (playerJson.id) localStorage.setItem('player:id', String(playerJson.id))
+          setPlayerLevel(toNumber(playerJson.level, 1))
+          setPlayerXP(toNumber(playerJson.xp, 0))
+          setPlayerStats({
+            strength: toNumber(playerJson.strength, 1),
+            intelligence: toNumber(playerJson.intelligence, 1),
+            agility: toNumber(playerJson.agility, 1),
+            vitality: toNumber(playerJson.vitality, 1),
+          })
+          setIsLoggedIn(true)
+          setAuthLoading(false)
+          // Load habits and completed quests for this player
+          try {
+            const [habRes, compRes] = await Promise.all([
+              fetch(`${API_BASE}/api/habits/`),
+              fetch(`${API_BASE}/api/completed-quests/`),
+            ])
+            if (habRes.ok) {
+              const habs = await habRes.json()
+              setHabits(habs)
+            }
+            if (compRes.ok) {
+              const comps = await compRes.json()
+              // Map completed quests into the shape expected by QuestHistory
+              setCompletedQuests(
+                comps.map((c: any) => ({
+                  id: String(c.id),
+                  habit_id: c.habit_id,
+                  name: c.name,
+                  difficulty: c.difficulty,
+                  xpEarned: c.xp_earned,
+                  completedAt: new Date(c.completed_at),
+                  category: c.category,
+                })),
+              )
+            }
+          } catch (e) {
+            console.warn('Failed to load habits/completions', e)
+          }
+          return true
+        }
+
+        if (res.status === 404) {
+          alert("No account found with that name. Please sign up first.")
+          return false
+        }
+
+        const text = await res.text()
+        alert(`Sign-in failed: ${res.status} ${text}`)
+        return false
+      }
+    } catch (err) {
+      // Network error or backend not running: do NOT allow silent local auth.
+      // Require the backend to be reachable to create or sign in users. This
+      // prevents unauthenticated access when the backend is down.
+      console.error("Backend unreachable:", err)
+      alert("Unable to reach authentication server. Please ensure the backend is running and try again.")
+      setAuthLoading(false)
+      return false
+    }
+    // Fallback: should never reach here but satisfy type checker
+    return false
+  }
+
 
   const handleCongratulationsComplete = () => {
     setShowCongratulations(false)
@@ -73,6 +296,8 @@ export default function HabitPlannerPage() {
     setIsLoggedIn(false)
     setPlayerName("")
     setShowCongratulations(false)
+    localStorage.removeItem('player:name')
+    localStorage.removeItem('player:id')
   }
 
   const handleShowAbout = () => {
@@ -80,37 +305,101 @@ export default function HabitPlannerPage() {
   }
 
   const completeHabit = (habitId: string) => {
+    // Optimistic UI update + persist to backend
     setHabits((prev) =>
       prev.map((habit) => {
         if (habit.id === habitId && !habit.completedToday) {
-          const completedQuest: CompletedQuest = {
-            id: habit.id,
-            name: habit.name,
-            difficulty: habit.difficulty,
-            xpEarned: habit.xpReward,
-            completedAt: new Date(),
-            category: habit.category,
-          }
-          setCompletedQuests((prev) => [...prev, completedQuest])
-
-          setPlayerXP((prevXP) => {
-            const newXP = prevXP + habit.xpReward
-            if (Math.floor(newXP / 100) > playerLevel - 1) {
-              setPlayerLevel((prev) => prev + 1)
-            }
-            return newXP
-          })
-
-          setPlayerStats((prev) => ({
-            ...prev,
-            [habit.category]: prev[habit.category] + 1,
-          }))
-
-          return {
+          // Immediately update UI
+          const updated = {
             ...habit,
             completedToday: true,
             streak: habit.streak + 1,
           }
+
+
+          // Compute new player XP/level/stats synchronously so async
+          // persistence uses consistent values (avoid relying on setState timing)
+          const curXP = toNumber(playerXP, 0)
+          const curLevel = toNumber(playerLevel, 1)
+          const curStats = {
+            strength: toNumber(playerStats.strength, 1),
+            intelligence: toNumber(playerStats.intelligence, 1),
+            agility: toNumber(playerStats.agility, 1),
+            vitality: toNumber(playerStats.vitality, 1),
+          }
+          const newXP = curXP + toNumber(habit.xpReward, 0)
+          const newLevel = Math.max(curLevel, Math.floor(newXP / 100) + 1)
+          const newStats = {
+            ...curStats,
+            [habit.category]: curStats[habit.category] + 1,
+          }
+
+          // Update player XP and stats locally immediately
+          setPlayerXP(newXP)
+          setPlayerLevel(newLevel)
+          setPlayerStats(newStats)
+
+          // Persist completion to backend (async, fire-and-forget but with internal error handling)
+          ;(async () => {
+            try {
+              const compRes = await fetch(`${API_BASE}/api/completed-quests/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  habit_id: habit.id,
+                  name: habit.name,
+                  difficulty: habit.difficulty,
+                  xp_earned: habit.xpReward,
+                  category: habit.category,
+                }),
+              })
+              if (compRes.ok) {
+                const comp = await compRes.json()
+                // add to completedQuests in state (use the server completion id and habit_id)
+                setCompletedQuests((prev) => [
+                  ...prev,
+                  {
+                    id: String(comp.id),
+                    habit_id: comp.habit_id,
+                    name: comp.name,
+                    difficulty: comp.difficulty,
+                    xpEarned: comp.xp_earned,
+                    completedAt: new Date(comp.completed_at),
+                    category: comp.category,
+                  },
+                ])
+                // Update habit with lastCompletionId so undo can find it
+                setHabits((prevHabits) => prevHabits.map((h) => (h.id === habit.id ? { ...h, lastCompletionId: comp.id } : h)))
+              }
+
+              // update habit.completedToday on server
+              await fetch(`${API_BASE}/api/habits/${encodeURIComponent(habit.id)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ completed_today: true, streak: updated.streak }),
+              })
+
+              // persist player state (xp, level, stats) using the computed values
+              if (playerId) {
+                await fetch(`${API_BASE}/api/players/${playerId}`, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    xp: newXP,
+                    level: newLevel,
+                    strength: newStats.strength,
+                    intelligence: newStats.intelligence,
+                    agility: newStats.agility,
+                    vitality: newStats.vitality,
+                  }),
+                })
+              }
+            } catch (e) {
+              console.warn('Failed to persist completion', e)
+            }
+          })()
+
+          return updated
         }
         return habit
       }),
@@ -118,6 +407,15 @@ export default function HabitPlannerPage() {
   }
 
   const deleteHabit = (habitId: string) => {
+    // Delete from server then update local state
+    ;(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/habits/${encodeURIComponent(habitId)}`, { method: 'DELETE' })
+        if (!res.ok) console.warn('Failed to delete habit on server', await res.text())
+      } catch (e) {
+        console.warn('Failed to delete habit', e)
+      }
+    })()
     setHabits((prev) => prev.filter((habit) => habit.id !== habitId))
     setCompletedQuests((prev) => prev.filter((quest) => quest.id !== habitId))
   }
@@ -126,34 +424,91 @@ export default function HabitPlannerPage() {
     setHabits((prev) =>
       prev.map((habit) => {
         if (habit.id === habitId && habit.completedToday) {
-          setCompletedQuests((prevQuests) => {
-            const questToRemove = prevQuests.find((quest) => quest.id === habitId)
-            if (questToRemove) {
-              setPlayerXP((prevXP) => {
-                const newXP = Math.max(0, prevXP - questToRemove.xpEarned)
-                if (Math.floor(newXP / 100) < playerLevel - 1) {
-                  setPlayerLevel((prev) => Math.max(1, prev - 1))
+          // Find the most recent matching completed quest in state (we store completion id in 'id' and habit_id)
+          const questToRemove = completedQuests.slice().reverse().find((quest) => quest.habit_id === habitId)
+          const completionIdToDelete = questToRemove ? questToRemove.id : habit.lastCompletionId
+          if (completionIdToDelete) {
+            ;(async () => {
+              try {
+                const res = await fetch(`${API_BASE}/api/completed-quests/${completionIdToDelete}`, { method: 'DELETE' })
+                if (!res.ok) console.warn('Failed to delete completion on server', await res.text())
+              } catch (e) {
+                console.warn('Failed to delete completion', e)
+              }
+            })()
+          }
+          
+          // Find the most recent matching completed quest in state (by habit_id)
+          // questToRemove will be used for xp/stat adjustments
+          // const questToRemove = completedQuests.findLast((quest) => quest.id === habitId)
+          
+          // (questToRemove already defined above)
+          if (questToRemove) {
+            // Compute new player values synchronously
+            const curXP = toNumber(playerXP, 0)
+            const curLevel = toNumber(playerLevel, 1)
+            const curStats = {
+              strength: toNumber(playerStats.strength, 1),
+              intelligence: toNumber(playerStats.intelligence, 1),
+              agility: toNumber(playerStats.agility, 1),
+              vitality: toNumber(playerStats.vitality, 1),
+            }
+            const newXP = Math.max(0, curXP - toNumber(questToRemove.xpEarned, 0))
+            const newLevel = Math.max(1, Math.floor(newXP / 100) + 1)
+            const newStats = {
+              ...curStats,
+              [questToRemove.category]: Math.max(1, curStats[questToRemove.category] - 1),
+            }
+
+            // Update local player state
+            setPlayerXP(newXP)
+            setPlayerLevel(newLevel)
+            setPlayerStats(newStats)
+
+            // Persist player state after undo
+            if (playerId) {
+              ;(async () => {
+                try {
+                  await fetch(`${API_BASE}/api/players/${playerId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      xp: newXP,
+                      level: newLevel,
+                      strength: newStats.strength,
+                      intelligence: newStats.intelligence,
+                      agility: newStats.agility,
+                      vitality: newStats.vitality,
+                    }),
+                  })
+                } catch (e) {
+                  console.warn('Failed to persist player after undo', e)
                 }
-                return newXP
+              })()
+            }
+
+            // Remove the completion from local history by completion id
+            setCompletedQuests((prevQuests) => prevQuests.filter((q) => q.id !== questToRemove.id))
+          }
+
+          // Update habit on server to mark as not completed today
+          ;(async () => {
+            try {
+              await fetch(`${API_BASE}/api/habits/${encodeURIComponent(habitId)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ completed_today: false, streak: Math.max(0, habit.streak - 1) }),
               })
-
-              setPlayerStats((prevStats) => ({
-                ...prevStats,
-                [questToRemove.category]: Math.max(1, prevStats[questToRemove.category] - 1),
-              }))
+            } catch (e) {
+              console.warn('Failed to update habit on undo', e)
             }
-
-            const questIndex = prevQuests.findLastIndex((quest) => quest.id === habitId)
-            if (questIndex !== -1) {
-              return prevQuests.filter((_, index) => index !== questIndex)
-            }
-            return prevQuests
-          })
+          })()
 
           return {
             ...habit,
             completedToday: false,
             streak: Math.max(0, habit.streak - 1),
+            lastCompletionId: null,
           }
         }
         return habit
@@ -162,13 +517,31 @@ export default function HabitPlannerPage() {
   }
 
   const addHabit = (newHabit: Omit<Habit, "id" | "streak" | "completedToday">) => {
-    const habit: Habit = {
-      ...newHabit,
-      id: Date.now().toString(),
-      streak: 0,
-      completedToday: false,
-    }
-    setHabits((prev) => [...prev, habit])
+    ;(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/habits/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newHabit),
+        })
+        if (res.ok) {
+          const created = await res.json()
+          setHabits((prev) => [...prev, { ...created }])
+          return
+        }
+        console.warn('Failed to create habit on server', await res.text())
+      } catch (e) {
+        console.warn('Failed to create habit', e)
+      }
+      // Fallback: local only
+      const habit: Habit = {
+        ...newHabit,
+        id: Date.now().toString(),
+        streak: 0,
+        completedToday: false,
+      }
+      setHabits((prev) => [...prev, habit])
+    })()
   }
 
   const handleOpenAddModal = () => {
@@ -187,6 +560,10 @@ export default function HabitPlannerPage() {
     return <CongratulationsScreen playerName={playerName} onComplete={handleCongratulationsComplete} />
   }
 
+  // Note: we intentionally do not block rendering while authLoading is true.
+  // The auto-login effect will set `isLoggedIn` when it completes. This
+  // avoids showing a full-page "Loading your session..." placeholder.
+
   if (!isLoggedIn) {
     return <AuthScreen onLogin={handleLogin} />
   }
@@ -195,7 +572,7 @@ export default function HabitPlannerPage() {
     <div className="min-h-screen bg-background p-4 md:p-6">
       <div className="max-w-7xl mx-auto space-y-6">
         <div className="text-center space-y-2">
-          <h1 className="text-4xl md:text-6xl font-bold text-glow">SOLO LEVELING SYSTEM</h1>
+          <h1 suppressHydrationWarning className="text-4xl md:text-6xl font-bold text-glow">SOLO LEVELING</h1>
           <p className="text-muted-foreground text-lg">
             Welcome back, <span className="text-primary font-semibold">{playerName}</span>! Level up your life through
             daily quests

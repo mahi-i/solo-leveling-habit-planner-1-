@@ -7,6 +7,7 @@ import { CheckCircle, Calendar, Trophy } from "lucide-react"
 
 export interface CompletedQuest {
   id: string
+  habit_id: string
   name: string
   difficulty: "E" | "D" | "C" | "B" | "A" | "S"
   xpEarned: number

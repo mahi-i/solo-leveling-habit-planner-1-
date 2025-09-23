@@ -11,7 +11,10 @@ import { User, Lock, Sword, UserPlus } from "lucide-react"
 import { playClickSound } from "@/lib/sound"
 
 interface AuthScreenProps {
-  onLogin: (playerName: string, isNewUser: boolean) => void // Added isNewUser parameter
+  // onLogin should return a Promise<boolean> indicating success (true)
+  // or failure (false). The form will wait for the result and only proceed
+  // when authentication/signup succeeds.
+  onLogin: (playerName: string, isNewUser: boolean) => Promise<boolean>
 }
 
 export function AuthScreen({ onLogin }: AuthScreenProps) {
@@ -20,12 +23,13 @@ export function AuthScreen({ onLogin }: AuthScreenProps) {
   const [password, setPassword] = useState("")
   const [confirmPassword, setConfirmPassword] = useState("")
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     playClickSound()
 
     if (!playerName.trim()) return
 
+    // Basic client-side password checks when signing up
     if (isSignUp) {
       if (password !== confirmPassword) {
         alert("Passwords don't match!")
@@ -35,9 +39,15 @@ export function AuthScreen({ onLogin }: AuthScreenProps) {
         alert("Password must be at least 6 characters!")
         return
       }
-      onLogin(playerName.trim(), true)
-    } else {
-      onLogin(playerName.trim(), false)
+    }
+
+    // Await the login/signup attempt. The handler will return true on
+    // success and false on failure. Only when true do we let the UI move on.
+    const success = await onLogin(playerName.trim(), isSignUp)
+    if (!success) {
+      // onLogin already shows errors for common cases; we keep UI on the
+      // auth screen when it fails.
+      return
     }
   }
 
@@ -56,7 +66,7 @@ export function AuthScreen({ onLogin }: AuthScreenProps) {
               <Sword className="w-12 h-12 text-primary" />
             </div>
           </div>
-          <h1 className="text-4xl font-bold text-glow">SOLO LEVELING</h1>
+          <h1 suppressHydrationWarning className="text-4xl font-bold text-glow">SOLO LEVELING</h1>
           <p className="text-muted-foreground text-lg">{isSignUp ? "Join the System" : "Enter the System"}</p>
         </div>
 
